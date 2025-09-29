@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 """
 CSV to SQLite Converter
@@ -21,7 +22,7 @@ def create_table_from_csv(cursor, csv_file):
     Create a SQLite table based on CSV headers.
     Returns the table name and column names.
     """
-    with open(csv_file, 'r', newline='', encoding='utf-8') as file:
+    with open(csv_file, 'r', newline='', encoding='utf-8-sig') as file:
         # Read the first row to get headers
         reader = csv.reader(file)
         headers = next(reader)
@@ -50,7 +51,7 @@ def insert_csv_data(cursor, csv_file, headers):
     """
     Insert CSV data into the SQLite table.
     """
-    with open(csv_file, 'r', newline='', encoding='utf-8') as file:
+    with open(csv_file, 'r', newline='', encoding='utf-8-sig') as file:
         reader = csv.DictReader(file)
         
         # Prepare insert statement

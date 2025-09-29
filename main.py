@@ -1,9 +1,44 @@
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field, validator
 import sqlite3
 import os
 from typing import List, Optional, Dict, Any
 import json
+import re
+
+# Valid measure names
+VALID_MEASURES = [
+    "Violent crime rate",
+    "Unemployment", 
+    "Children in poverty",
+    "Diabetic screening",
+    "Mammography screening",
+    "Preventable hospital stays",
+    "Uninsured",
+    "Sexually transmitted infections",
+    "Physical inactivity",
+    "Adult obesity",
+    "Premature Death",
+    "Daily fine particulate matter"
+]
+
+class CountyDataRequest(BaseModel):
+    zip: str = Field(..., description="5-digit ZIP code")
+    measure_name: str = Field(..., description="Health measure name")
+    coffee: Optional[str] = Field(None, description="Optional coffee parameter")
+    
+    @validator('zip')
+    def validate_zip(cls, v):
+        if not re.match(r'^\d{5}$', v):
+            raise ValueError('ZIP code must be exactly 5 digits')
+        return v
+    
+    @validator('measure_name')
+    def validate_measure_name(cls, v):
+        if v not in VALID_MEASURES:
+            raise ValueError(f'measure_name must be one of: {", ".join(VALID_MEASURES)}')
+        return v
 
 app = FastAPI(
     title="County Health Data API",
@@ -51,14 +86,15 @@ async def root():
         "message": "County Health Data API",
         "version": "1.0.0",
         "endpoints": {
-            "/county_data": "Get county health data with optional filters",
+            "/county_data": "POST endpoint - Get county health data by ZIP code and measure name",
             "/zip_data": "Get zip code to county mapping data",
             "/county_data/states": "Get list of all states in health database",
             "/county_data/measures": "Get list of all health measures",
             "/county_data/{fipscode}": "Get county data by FIPS code",
             "/health": "Health check endpoint",
             "/docs": "API documentation"
-        }
+        },
+        "valid_measures": VALID_MEASURES
     }
 
 @app.get("/health")
@@ -89,99 +125,85 @@ async def health_check():
     except Exception as e:
         return {"status": "unhealthy", "error": str(e)}
 
-@app.get("/county_data")
-async def get_county_data(
-    state: Optional[str] = Query(None, description="Filter by state name"),
-    county: Optional[str] = Query(None, description="Filter by county name"),
-    measure_name: Optional[str] = Query(None, description="Filter by measure name"),
-    year_span: Optional[str] = Query(None, description="Filter by year span"),
-    limit: int = Query(100, ge=1, le=1000, description="Number of records to return"),
-    offset: int = Query(0, ge=0, description="Number of records to skip")
-):
+@app.post("/county_data")
+async def get_county_data(request: CountyDataRequest):
     """
-    Get county health data with optional filters.
+    Get county health data by ZIP code and measure name.
     
-    Returns county health ranking data with support for filtering by:
-    - State name
-    - County name  
-    - Measure name
-    - Year span
+    Accepts JSON POST data with:
+    - zip: 5-digit ZIP code (required)
+    - measure_name: Health measure name (required)
+    - coffee: Optional parameter (if "teapot", returns HTTP 418)
     
-    Supports pagination with limit and offset parameters.
+    Returns county health ranking data for the specified ZIP code and measure.
     """
     try:
-        conn = get_db_connection("health")
-        conn.row_factory = dict_factory
-        cursor = conn.cursor()
+        # Check for coffee=teapot first (HTTP 418)
+        if request.coffee == "teapot":
+            raise HTTPException(status_code=418, detail="I'm a teapot")
         
-        # Build the query with filters
-        query = "SELECT * FROM data WHERE 1=1"
-        params = []
+        # Validate required fields (Pydantic already handles this, but being explicit)
+        if not request.zip or not request.measure_name:
+            raise HTTPException(status_code=400, detail="Both 'zip' and 'measure_name' are required")
         
-        if state:
-            query += " AND State LIKE ?"
-            params.append(f"%{state}%")
-            
-        if county:
-            query += " AND County LIKE ?"
-            params.append(f"%{county}%")
-            
-        if measure_name:
-            query += " AND Measure_name LIKE ?"
-            params.append(f"%{measure_name}%")
-            
-        if year_span:
-            query += " AND Year_span LIKE ?"
-            params.append(f"%{year_span}%")
+        # Get county information from ZIP code
+        zip_conn = get_db_connection("zip")
+        zip_conn.row_factory = dict_factory
+        zip_cursor = zip_conn.cursor()
         
-        # Add ordering and pagination
-        query += " ORDER BY State, County, Year_span LIMIT ? OFFSET ?"
-        params.extend([limit, offset])
+        # Find county for the ZIP code
+        zip_cursor.execute("SELECT county, state_abbreviation FROM data WHERE zip = ? LIMIT 1", (request.zip,))
+        zip_result = zip_cursor.fetchone()
+        zip_conn.close()
         
-        cursor.execute(query, params)
-        results = cursor.fetchall()
+        if not zip_result:
+            raise HTTPException(status_code=404, detail=f"No data found for ZIP code: {request.zip}")
         
-        # Get total count for pagination info
-        count_query = "SELECT COUNT(*) FROM data WHERE 1=1"
-        count_params = []
+        county_name = zip_result["county"]
+        state_abbrev = zip_result["state_abbreviation"]
         
-        if state:
-            count_query += " AND State LIKE ?"
-            count_params.append(f"%{state}%")
-            
-        if county:
-            count_query += " AND County LIKE ?"
-            count_params.append(f"%{county}%")
-            
-        if measure_name:
-            count_query += " AND Measure_name LIKE ?"
-            count_params.append(f"%{measure_name}%")
-            
-        if year_span:
-            count_query += " AND Year_span LIKE ?"
-            count_params.append(f"%{year_span}%")
+        # Get health data for the county and measure
+        health_conn = get_db_connection("health")
+        health_conn.row_factory = dict_factory
+        health_cursor = health_conn.cursor()
         
-        cursor.execute(count_query, count_params)
-        total_count = cursor.fetchone()["COUNT(*)"]
+        # Query health data with proper SQL parameterization
+        health_cursor.execute(
+            "SELECT * FROM data WHERE County = ? AND Measure_name = ? ORDER BY Year_span",
+            (county_name, request.measure_name)
+        )
+        health_results = health_cursor.fetchall()
+        health_conn.close()
         
-        conn.close()
+        if not health_results:
+            raise HTTPException(status_code=404, detail=f"No data found for ZIP code {request.zip} and measure '{request.measure_name}'")
         
-        return {
-            "data": results,
-            "pagination": {
-                "total": total_count,
-                "limit": limit,
-                "offset": offset,
-                "has_more": offset + limit < total_count
-            },
-            "filters_applied": {
-                "state": state,
-                "county": county,
-                "measure_name": measure_name,
-                "year_span": year_span
+        # Convert results to the expected schema format
+        formatted_results = []
+        for row in health_results:
+            formatted_row = {
+                "confidence_interval_lower_bound": row.get("Confidence_Interval_Lower_Bound", ""),
+                "confidence_interval_upper_bound": row.get("Confidence_Interval_Upper_Bound", ""),
+                "county": row.get("County", ""),
+                "county_code": row.get("County_code", ""),
+                "data_release_year": row.get("Data_Release_Year", ""),
+                "denominator": row.get("Denominator", ""),
+                "fipscode": row.get("fipscode", ""),
+                "measure_id": row.get("Measure_id", ""),
+                "measure_name": row.get("Measure_name", ""),
+                "numerator": row.get("Numerator", ""),
+                "raw_value": row.get("Raw_value", ""),
+                "state": row.get("State", ""),
+                "state_code": row.get("State_code", ""),
+                "year_span": row.get("Year_span", "")
             }
-        }
+            formatted_results.append(formatted_row)
         
+        return formatted_results
+        
+    except HTTPException:
+        # Re-raise HTTP exceptions as-is
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
 
@@ -301,21 +323,8 @@ async def get_states():
 
 @app.get("/county_data/measures")
 async def get_measures():
-    """Get list of all unique measure names in the health database"""
-    try:
-        conn = get_db_connection("health")
-        conn.row_factory = dict_factory
-        cursor = conn.cursor()
-        
-        cursor.execute("SELECT DISTINCT Measure_name FROM data ORDER BY Measure_name")
-        measures = cursor.fetchall()
-        
-        conn.close()
-        
-        return {"measures": [measure["Measure_name"] for measure in measures]}
-        
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
+    """Get list of all valid measure names"""
+    return {"measures": VALID_MEASURES}
 
 @app.get("/county_data/{fipscode}")
 async def get_county_by_fips(fipscode: str):
