@@ -1,6 +1,6 @@
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field, validator
+from pydantic import BaseModel, Field, field_validator
 import sqlite3
 import os
 from typing import List, Optional, Dict, Any
@@ -28,13 +28,15 @@ class CountyDataRequest(BaseModel):
     measure_name: str = Field(..., description="Health measure name")
     coffee: Optional[str] = Field(None, description="Optional coffee parameter")
     
-    @validator('zip')
+    @field_validator('zip')
+    @classmethod
     def validate_zip(cls, v):
         if not re.match(r'^\d{5}$', v):
             raise ValueError('ZIP code must be exactly 5 digits')
         return v
     
-    @validator('measure_name')
+    @field_validator('measure_name')
+    @classmethod
     def validate_measure_name(cls, v):
         if v not in VALID_MEASURES:
             raise ValueError(f'measure_name must be one of: {", ".join(VALID_MEASURES)}')
